@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Youtube Target Chat Monitor
 // @namespace    http://tampermonkey.net/
-// @version      1.5
+// @version      1.6
 // @description  스패너/오너/지정 채널 채팅을 고정 패널 1개에 누적 표시하고, 번역하여 동시 표기.
 // @author       JKAKK
 // @match        https://www.youtube.com/live_chat*
@@ -13,12 +13,14 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
 // ==/UserScript==
 
 (function ()
 {
     'use strict';
 
+// #region 변수 영역
     // 플로팅 패널 컨테이너
     const PANEL_ID = 'tm-floating-spanner-panel';
     // 채팅 목록 영역
@@ -32,6 +34,9 @@
     const MSG_TYPE = 'TM_YT_CHAT_PIN';
     const TS_REQ_TYPE = 'TM_YT_TS_REQ';
     const TS_RES_TYPE = 'TM_YT_TS_RES';
+
+    const IS_DEBUG = false;
+
 
     /**
      * #### 목표 채널 목록
@@ -50,6 +55,9 @@
     let unreadCount = 0;
     let autoScroll = true;
     let latestVideoTime = null;
+
+// #endregion
+
 
 
     /**
@@ -589,6 +597,7 @@
 
         row.appendChild(meta);
         row.appendChild(body);
+        // 텍스트 번역 요청
         attachTranslationSection(row, payload, list, 'ko');
         list.appendChild(row);
 
@@ -608,8 +617,10 @@
         }
     }
 
+// #region 텍스트 번역 관련
+    
     /**
-     * #### 카드 하단에 구글 번역 영역 부착 및 비동기 반영
+     * #### 카드 하단에 구글 번역 영역 부착 및 비동기 반영 (디버그 로그 포함)
      * @param {HTMLElement} row - 채팅 카드 컨테이너 요소
      * @param {object} payload - 역할, 작성자, 본문, 파츠, 시각, 영상 시간 정보
      * @param {HTMLElement} list - 스크롤 보정용 패널 목록 요소
@@ -618,9 +629,25 @@
      */
     function attachTranslationSection(row, payload, list, targetLang = 'ko')
     {
+        log('[JKYTCM] attachTranslationSection 진입', {
+            author: payload?.author,
+            targetLang,
+            hasTranslateFn: typeof translateText === 'function',
+            hasGmXhr: typeof GM_xmlhttpRequest === 'function'
+        });
+
+        if (typeof translateText !== 'function')
+        {
+            console.error('[JKYTCM] translateText 함수가 정의되지 않았습니다.');
+            return;
+        }
+
         const SOURCE_TEXT = (partsToKeyText(payload.parts) || payload.text || '').trim();
+        log('[JKYTCM] attachTranslationSection 원문 추출', { SOURCE_TEXT });
+
         if (!SOURCE_TEXT)
         {
+            log('[JKYTCM] 원문이 비어 있어 번역 영역 생략');
             return;
         }
 
@@ -633,29 +660,124 @@
 
         row.appendChild(divider);
         row.appendChild(translationEl);
+        log('[JKYTCM] 번역 DOM 부착 완료');
 
-        translateText(SOURCE_TEXT, targetLang).then((translated) =>
+        translateText(SOURCE_TEXT, targetLang)
+            .then((translated) =>
+            {
+                log('[JKYTCM] translateText 응답 수신', {
+                    isConnected: row.isConnected,
+                    translated
+                });
+
+                if (!row.isConnected)
+                {
+                    log('[JKYTCM] 카드가 이미 DOM에서 제거됨');
+                    return;
+                }
+
+                if (!translated || translated.trim() === SOURCE_TEXT)
+                {
+                    log('[JKYTCM] 번역 결과 없음 또는 원문과 동일 -> 영역 제거');
+                    divider.remove();
+                    translationEl.remove();
+                    return;
+                }
+
+                translationEl.textContent = translated;
+                log('[JKYTCM] 번역 텍스트 반영 완료');
+
+                if (autoScroll && list)
+                {
+                    list.scrollTop = list.scrollHeight;
+                }
+            })
+            .catch((err) =>
+            {
+                console.error('[JKYTCM] attachTranslationSection 프로미스 오류', err);
+            });
+    }
+
+    const translationCache = new Map();
+
+    /**
+     * #### 구글 번역 엔드포인트로 채팅 텍스트 번역
+     * @param {string} text - 번역할 원문 텍스트
+     * @param {string} targetLang - 목표 언어 코드 (예: 'ko')
+     * @returns {Promise<string>} - 번역된 문자열(실패 시 빈 문자열)
+     */
+    function translateText(text, targetLang = 'ko')
+    {
+        const CLEAN = (text || '').trim();
+        if (!CLEAN)
         {
-            if (!row.isConnected)
-            {
-                return;
-            }
+            return Promise.resolve('');
+        }
 
-            if (!translated || translated.trim() === SOURCE_TEXT)
-            {
-                divider.remove();
-                translationEl.remove();
-                return;
-            }
+        const CACHE_KEY = `${targetLang}|${CLEAN}`;
+        if (translationCache.has(CACHE_KEY))
+        {
+            return Promise.resolve(translationCache.get(CACHE_KEY));
+        }
 
-            translationEl.textContent = translated;
+        const URL = 'https://translate.googleapis.com/translate_a/single'
+            + `?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(CLEAN)}`;
 
-            if (autoScroll && list)
-            {
-                list.scrollTop = list.scrollHeight;
-            }
+        return new Promise((resolve) =>
+        {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url: URL,
+                onload: (res) =>
+                {
+                    try
+                    {
+                        const DATA = JSON.parse(res.responseText);
+                        const TRANSLATED = Array.isArray(DATA?.[0])
+                            ? DATA[0].map((chunk) => chunk?.[0] || '').join('')
+                            : '';
+                        translationCache.set(CACHE_KEY, TRANSLATED);
+                        resolve(TRANSLATED);
+                    }
+                    catch (_)
+                    {
+                        resolve('');
+                    }
+                },
+                onerror: () => resolve('')
+            });
         });
     }
+
+// #endregion
+
+
+
+    /**
+     * #### 전용 디버그 로거
+     * @description [JKYTCM] [타임스탬프] [호출함수명] \n 메시지 구성
+     * @param {string} msg - 메시지
+     * @returns {void} - 
+     */
+    function log(msg) 
+    {
+        if(IS_DEBUG === false)
+            return
+    
+        const now = new Date();
+        // `HH:MM:SS` 형식 추출
+        const timeStr = now.toTimeString().split(' ')[0]; 
+    
+         // log()를 직접 호출한 함수명 추출
+        const caller = new Error().stack
+            ?.split('\n')[2]
+            ?.trim()
+            ?.match(/at (.+?) \(/)?.[1] ?? `unknown`;
+    
+        console.log(`[JKYTCM] [${timeStr}] [${caller}]\n${msg}`);
+    }
+
+
 
 
     /**
