@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Youtube Target Chat Monitor
 // @namespace    http://tampermonkey.net/
-// @version      1.4
+// @version      1.5
 // @description  스패너/오너/지정 채널 채팅을 고정 패널 1개에 누적 표시하고, 번역하여 동시 표기.
 // @author       JKAKK
 // @match        https://www.youtube.com/live_chat*
@@ -589,6 +589,7 @@
 
         row.appendChild(meta);
         row.appendChild(body);
+        attachTranslationSection(row, payload, list, 'ko');
         list.appendChild(row);
 
         while (list.children.length > MAX_ITEMS)
@@ -606,6 +607,56 @@
             updateUnreadBadge();
         }
     }
+
+    /**
+     * #### 카드 하단에 구글 번역 영역 부착 및 비동기 반영
+     * @param {HTMLElement} row - 채팅 카드 컨테이너 요소
+     * @param {object} payload - 역할, 작성자, 본문, 파츠, 시각, 영상 시간 정보
+     * @param {HTMLElement} list - 스크롤 보정용 패널 목록 요소
+     * @param {string} targetLang - 번역 대상 언어 코드
+     * @returns {void} - 구분선과 번역 텍스트 요소를 추가하고 비동기 갱신
+     */
+    function attachTranslationSection(row, payload, list, targetLang = 'ko')
+    {
+        const SOURCE_TEXT = (partsToKeyText(payload.parts) || payload.text || '').trim();
+        if (!SOURCE_TEXT)
+        {
+            return;
+        }
+
+        const divider = document.createElement('div');
+        divider.style.cssText = 'border-top: 1px dashed rgba(255, 255, 255, 0.22); margin: 5px 0 4px;';
+
+        const translationEl = document.createElement('div');
+        translationEl.style.cssText = 'font-size: 12px; color: #cfd6e4; opacity: 0.9;';
+        translationEl.textContent = '번역 중...';
+
+        row.appendChild(divider);
+        row.appendChild(translationEl);
+
+        translateText(SOURCE_TEXT, targetLang).then((translated) =>
+        {
+            if (!row.isConnected)
+            {
+                return;
+            }
+
+            if (!translated || translated.trim() === SOURCE_TEXT)
+            {
+                divider.remove();
+                translationEl.remove();
+                return;
+            }
+
+            translationEl.textContent = translated;
+
+            if (autoScroll && list)
+            {
+                list.scrollTop = list.scrollHeight;
+            }
+        });
+    }
+
 
     /**
      * #### 개별 채팅 렌더러 노드 처리
